@@ -21,6 +21,7 @@ from twisted.internet import reactor
 from twisted.internet.defer import Deferred, ensureDeferred, DeferredList, race, CancelledError, TimeoutError
 from twisted.internet.task import deferLater
 from twisted.internet.protocol import Factory, Protocol
+from twisted.internet.interfaces import ITCPTransport
 from twisted.internet.error import ConnectionDone
 from twisted.internet.stdio import StandardIO
 from twisted.protocols.basic import LineReceiver
@@ -28,6 +29,7 @@ from twisted.python.failure import Failure
 from zope.interface import directlyProvides
 from wormhole.cli.public_relay import RENDEZVOUS_RELAY as PUBLIC_MAILBOX_URL, TRANSIT_RELAY
 import wormhole.errors as wormhole_errors
+from wormhole._dilation.connection import DilatedConnectionProtocol
 
 from .observer import When, Next
 from .messages import (
@@ -100,6 +102,29 @@ def _sequential_id():
 
 
 allocate_connection_id = partial(next, _sequential_id())
+
+
+def _send_small_writes_at_once(transport):
+    """
+    Turn off Nagle's algorithm, which holds back a small write until
+    the one before it is acknowledged: much of what a tunnel carries
+    is small writes, waiting on replies.
+    """
+    if ITCPTransport.providedBy(transport):
+        transport.setTcpNoDelay(True)
+
+
+# magic-wormhole leaves Nagle's algorithm on for Dilation's own
+# connection; until it turns it off itself, we do
+_dilated_connection_made = DilatedConnectionProtocol.connectionMade
+
+
+def _dilated_connection_made_at_once(self):
+    _send_small_writes_at_once(self.transport)
+    _dilated_connection_made(self)
+
+
+DilatedConnectionProtocol.connectionMade = _dilated_connection_made_at_once
 
 
 #@frozen
@@ -591,7 +616,7 @@ class ConnectionForward(Protocol):
     )
 
     def connectionMade(self):
-        pass
+        _send_small_writes_at_once(self.transport)
 
     def dataReceived(self, data):
         self.got_bytes(data)
@@ -605,6 +630,7 @@ class LocalServerFarSide(Protocol):
     """
 
     def connectionMade(self):
+        _send_small_writes_at_once(self.transport)
         self.remote = None
         self.conn_id = allocate_connection_id()
 
